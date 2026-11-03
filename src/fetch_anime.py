@@ -921,7 +921,7 @@ def pick_result(results, titles, anilist_id=None):
     """The search result that really is this anime. An AniList id carried by the catalog decides; otherwise right words
     and compatible season/stage numbers, exact name first, then the shortest."""
     best = None
-    for sid, names in results:
+    for pos, (sid, names) in enumerate(results):
         emb_id = _embedded_anilist_id(sid)
         if emb_id and anilist_id:
             if emb_id == str(anilist_id):
@@ -931,7 +931,7 @@ def pick_result(results, titles, anilist_id=None):
         if not ok:
             continue
         exact = any(tokenize(n) == tokenize(t) for n in ok for t in titles)
-        key = (0 if exact else 1, min(len(n) for n in ok), sid)
+        key = (0 if exact else 1, min(len(n) for n in ok), pos)   # same name (JoJo's 1993/2000/2012): the catalog's ranking decides
         if best is None or key < best[0]:
             best = (key, sid, ok[0])
     return (best[1], best[2]) if best else None
@@ -1350,8 +1350,17 @@ def build_candidates(media):
         for piece in re.split(r'\s*[:\uff1a]\s+', q or ''):
             if len(piece.split()) >= 2 and piece != q and piece not in parts:
                 parts.append(piece)
-    rich = list(dict.fromkeys(raw + cleaned + parts))
-    plain = list(dict.fromkeys(raw + cleaned))
+    # Several AniList entries can share one title (JoJo's Bizarre Adventure: 1993, 2000, 2012). 'Title YEAR' ranks the right one
+    # first in the catalog, so those searches go BEFORE the plain title (the plain one stays as the fallback).
+    yeared = [q for q in raw if year and str(year) in q]
+    raw_y = yeared + [q for q in raw if q not in yeared]
+    cleaned_y = []
+    for q in raw_y:
+        q = clean_query(q)
+        if q and q not in cleaned_y:
+            cleaned_y.append(q)
+    rich = list(dict.fromkeys(raw_y + cleaned_y + parts))
+    plain = list(dict.fromkeys(raw_y + cleaned_y))
     return {'ani-cli': cleaned, 'ani-cli-rs': rich, 'ani-tupi': plain, 'goanime': plain}
 
 
