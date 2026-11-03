@@ -917,21 +917,26 @@ def result_verdict(sid, names, titles, anilist_id=None):
     return result_match(names[0], titles)
 
 
-def pick_result(results, titles, anilist_id=None):
-    """The search result that really is this anime. An AniList id carried by the catalog decides; otherwise right words
-    and compatible season/stage numbers, exact name first, then the shortest."""
+def pick_result(results, titles, anilist_id=None, episode=None):
     best = None
     for pos, (sid, names) in enumerate(results):
         emb_id = _embedded_anilist_id(sid)
         if emb_id and anilist_id:
             if emb_id == str(anilist_id):
                 return sid, names[0]
-            continue                                   # the catalog knows it is another entry
+            continue
+        eps = rs_embedded(sid).get('episodes')
+        eps = int(eps) if str(eps).isdigit() else None
+        try:
+            if episode and eps is not None and eps < float(episode):
+                continue        # entry too short to contain this episode
+        except (TypeError, ValueError):
+            pass
         ok = [n for n in names if result_match(n, titles)[0]]
         if not ok:
             continue
         exact = any(tokenize(n) == tokenize(t) for n in ok for t in titles)
-        key = (0 if exact else 1, min(len(n) for n in ok), pos)   # same name (JoJo's 1993/2000/2012): the catalog's ranking decides
+        key = (0 if exact else 1, min(len(n) for n in ok), pos)
         if best is None or key < best[0]:
             best = (key, sid, ok[0])
     return (best[1], best[2]) if best else None
@@ -1011,7 +1016,7 @@ def try_ani_cli_rs(candidates, titles, primary, anilist_id, target_ep):
                     log(f"[!] ani-cli-rs search failed ({provider}, '{query}', code {rc}): {(err or out).strip()[-160:]}")
                     continue
                 parsed = parse_rs_results(out)
-                show = pick_result(parsed, titles, anilist_id)
+                show = pick_result(parsed, titles, anilist_id, episode=target_ep)
                 log(f"[i] ani-cli-rs {provider}/{mode}: '{query}' -> {len(parsed)} result(s)" + (" (match)" if show else ""))
                 if show:
                     break
