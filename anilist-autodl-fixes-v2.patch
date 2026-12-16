@@ -1,0 +1,151 @@
+--- cur.py	2026-12-16 19:30:29.705547708 +0000
++++ merged.py	2026-12-16 19:30:39.569739988 +0000
+@@ -204,16 +204,42 @@
+         yield root, files
+ 
+ 
+-def episode_on_disk(media, ep, filename=None):
++def file_owners(history):
++    """{file name: AniList id} for every file THIS TOOL downloaded (history keys are '<AniList id>_<episode>')."""
++    return {fname: str(key).split('_')[0] for key, fname in (history or {}).items() if fname}
++
++
++def owns_file(media, fname, owners):
++    """Is this library file really an episode of THIS AniList entry?
++    1. A file the tool downloaded belongs to the entry it was downloaded for - names are never consulted (several entries can
++       share one title: JoJo's Bizarre Adventure 1993/2000/2012, or a film and its sequel whose title is part of the other's).
++    2. A file the tool has no record of (older versions, files you added) must carry the SAME title (not merely a shorter
++       piece of a longer one) and compatible season/stage numbers."""
++    owner = owners.get(fname)
++    if owner is not None:
++        return owner == str(media.get('id'))
++    _, main = file_name_tokens(fname)
++    if not main:
++        return False
++    stem = re.sub(r'\bepisode\s*\d+.*$', ' ', os.path.splitext(fname)[0], flags=re.IGNORECASE)
++    stem = re.sub(r'[(\[].*?[)\]]', ' ', stem)
++    mine = sequel_markers(stem)
++    for t in all_titles(media):
++        if tokenize(t) == main and markers_compatible(mine, sequel_markers(t)):
++            return True
++    return False
++
++
++def episode_on_disk(media, ep, filename=None, owners=None):
+     """True if the episode file still exists in DOWNLOAD_DIR."""
+     if filename:
+         return os.path.exists(os.path.join(DOWNLOAD_DIR, filename))
+-    titles = all_titles(media)  # legacy entry / unknown filename: look for a matching file
++    owners = owners or {}      # legacy entry / unknown filename: look for a file that is really this entry's
+     for _, files in walk_library():
+         for f in files:
+             if f.lower().endswith(VIDEO_EXTS):
+                 m = re.search(r'Episode\s+(\d+)\s*$', os.path.splitext(f)[0], re.IGNORECASE)
+-                if m and int(m.group(1)) == ep and title_match(titles, f):
++                if m and int(m.group(1)) == ep and owns_file(media, f, owners):
+                     return True
+     return False
+ 
+@@ -374,14 +400,14 @@
+                 log(f"[!] Could not trash {other}: {e}")
+ 
+ 
+-def cleanup_watched_episodes(media, progress):
++def cleanup_watched_episodes(media, progress, owners=None):
+     if not progress or progress <= 0:
+         return
+-    titles = all_titles(media)
+-    if not titles:
++    if not all_titles(media):
+         return
++    owners = owners or {}
+     for root, fname, ep in episode_files():
+-        if ep <= progress and title_match(titles, fname):
++        if ep <= progress and owns_file(media, fname, owners):
+             move_to_trash(root, fname, f"Watched (Progress: Ep {progress})")
+ 
+ 
+@@ -416,9 +442,9 @@
+             pass
+ 
+ 
+-def restore_from_trash(media, ep):
++def restore_from_trash(media, ep, owners=None):
+     """If this episode is in the trash (e.g. watched count was lowered), move it back instead of downloading."""
+-    titles = all_titles(media)
++    owners = owners or {}
+     try:
+         names = os.listdir(TRASH_DIR)
+     except OSError:
+@@ -428,7 +454,7 @@
+             continue
+         stem = os.path.splitext(f)[0]
+         m = re.search(r'Episode\s+(\d+)\s*$', stem, re.IGNORECASE)
+-        if m and int(m.group(1)) == ep and title_match(titles, f):
++        if m and int(m.group(1)) == ep and owns_file(media, f, owners):
+             for other in names:
+                 if other == f or other.startswith(stem + '.'):
+                     try:
+@@ -1369,11 +1395,28 @@
+     return {'ani-cli': cleaned, 'ani-cli-rs': rich, 'ani-tupi': plain, 'goanime': plain}
+ 
+ 
+-def download_anime_entry(media, target_ep):
++def file_title(media, primary, ep, history):
++    """The name the file gets: '<Title> Episode <ep>'. When ANOTHER AniList entry already owns that exact name (same title,
++    e.g. JoJo's Bizarre Adventure 2012 vs 2000, or two films both 'Episode 1'), the year is added - '<Title> (2012) Episode 1' -
++    so the two never overwrite each other. A '(tag)' is ignored by the title matching."""
++    stem = f"{safe_name(primary)} Episode {ep}".lower()
++    mine = str(media.get('id'))
++    taken = False
++    for fname, owner in file_owners(history).items():
++        if owner != mine and os.path.splitext(fname)[0].lower() == stem and os.path.exists(os.path.join(DOWNLOAD_DIR, fname)):
++            taken = True
++            break
++    if not taken:
++        return primary
++    year = media.get('seasonYear') or (media.get('startDate') or {}).get('year') or mine
++    return f"{primary} ({year})"
++
++
++def download_anime_entry(media, target_ep, history=None):
+     t = media.get('title') or {}
+     eng, rom = t.get('english'), t.get('romaji')
+     year = media.get('seasonYear') or (media.get('startDate') or {}).get('year')
+-    primary = eng or rom
++    primary = file_title(media, eng or rom, target_ep, history)
+     titles = all_titles(media)
+ 
+     per_engine = build_candidates(media)
+@@ -1445,7 +1488,7 @@
+     # Pass 1: move watched episodes to the trash first, so the space check below sees the real picture.
+     for entry, planning in entries:
+         if not planning:
+-            cleanup_watched_episodes(entry.get('media') or {}, entry.get('progress') or 0)
++            cleanup_watched_episodes(entry.get('media') or {}, entry.get('progress') or 0, file_owners(history))
+     if LIST_ERRORS == errors_before:
+         cleanup_left_lists(history, [(e.get('media') or {}).get('id') for e, _ in entries])
+     else:
+@@ -1489,11 +1532,11 @@
+ 
+         for target_ep in range(progress + 1, max_target_ep + 1):
+             key = f"{media_id}_{target_ep}"
+-            if episode_on_disk(media, target_ep, history.get(key)):
++            if episode_on_disk(media, target_ep, history.get(key), file_owners(history)):
+                 if not planning:
+                     log(f"[-] '{raw_title}' Ep {target_ep} already on disk.")
+                 continue
+-            if restore_from_trash(media, target_ep):
++            if restore_from_trash(media, target_ep, file_owners(history)):
+                 log(f"[↩] '{raw_title}' Ep {target_ep} restored from trash.")
+                 continue
+             if key in history:
+@@ -1507,7 +1550,7 @@
+                 return
+             log(f"Targeting{' (planned)' if planning else ''} '{raw_title}' Ep {target_ep} "
+                 f"(Progress: Ep {progress} | Max Available: Ep {latest_released})")
+-            filename, reason = download_anime_entry(media, target_ep)
++            filename, reason = download_anime_entry(media, target_ep, history)
+             if filename:
+                 history[key] = filename
+                 failures.pop(key, None)
